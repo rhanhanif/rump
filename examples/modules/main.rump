@@ -1,0 +1,10 @@
+﻿mod main
+
+use math
+
+fn main() -> i32 {
+    let value = add(20, 22)
+    println(value)
+    println(double(value))
+    return 0
+}

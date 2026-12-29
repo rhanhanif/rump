@@ -5,6 +5,7 @@ mod diagnostic;
 mod formatter;
 mod interp;
 mod lexer;
+mod loader;
 mod parser;
 
 use std::env;
@@ -17,6 +18,7 @@ use codegen_c::CCodegen;
 use diagnostic::render_diagnostics;
 use interp::Interpreter;
 use lexer::Lexer;
+use loader::LoadedProgram;
 use parser::Parser;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,16 +62,16 @@ fn main() {
 
 fn cmd_run(args: &[String]) -> Result<(), i32> {
     let file = require_file_arg(args, "run")?;
-    let source = read_source(&file)?;
-    let program = parse_and_check(&file, &source)?;
+    let loaded = loader::load_program(&file)?;
+    let program = check_loaded(&loaded)?;
 
     let mut interpreter = Interpreter::new(&program).map_err(|d| {
-        eprintln!("{}", d.render(&file.display().to_string(), &source));
+        eprintln!("{}", d.render(&loaded.source_name, &loaded.source));
         1
     })?;
 
     let exit_code = interpreter.run_main().map_err(|d| {
-        eprintln!("{}", d.render(&file.display().to_string(), &source));
+        eprintln!("{}", d.render(&loaded.source_name, &loaded.source));
         1
     })?;
 
@@ -123,11 +125,11 @@ fn cmd_build(args: &[String]) -> Result<(), i32> {
         1
     })?;
 
-    let source = read_source(&file)?;
-    let program = parse_and_check(&file, &source)?;
+    let loaded = loader::load_program(&file)?;
+    let program = check_loaded(&loaded)?;
 
     let c_source = CCodegen::new(&program).generate(&program).map_err(|d| {
-        eprintln!("{}", d.render(&file.display().to_string(), &source));
+        eprintln!("{}", d.render(&loaded.source_name, &loaded.source));
         1
     })?;
 
@@ -186,8 +188,8 @@ fn cmd_build(args: &[String]) -> Result<(), i32> {
 
 fn cmd_check(args: &[String]) -> Result<(), i32> {
     let file = require_file_arg(args, "check")?;
-    let source = read_source(&file)?;
-    let _program = parse_and_check(&file, &source)?;
+    let loaded = loader::load_program(&file)?;
+    let _program = check_loaded(&loaded)?;
     println!("ok: {}", file.display());
     Ok(())
 }
@@ -336,23 +338,12 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
     Ok(())
 }
 
-fn parse_and_check(file: &Path, source: &str) -> Result<ast::Program, i32> {
-    let tokens = Lexer::new(source).tokenize().map_err(|diags| {
-        eprintln!("{}", render_diagnostics(&diags, &file.display().to_string(), source));
+fn check_loaded(loaded: &LoadedProgram) -> Result<ast::Program, i32> {
+    Checker::new().check(&loaded.program).map_err(|diags| {
+        eprintln!("{}", render_diagnostics(&diags, &loaded.source_name, &loaded.source));
         1
     })?;
-
-    let program = Parser::new(tokens).parse_program().map_err(|diags| {
-        eprintln!("{}", render_diagnostics(&diags, &file.display().to_string(), source));
-        1
-    })?;
-
-    Checker::new().check(&program).map_err(|diags| {
-        eprintln!("{}", render_diagnostics(&diags, &file.display().to_string(), source));
-        1
-    })?;
-
-    Ok(program)
+    Ok(loaded.program.clone())
 }
 
 fn require_file_arg(args: &[String], cmd: &str) -> Result<PathBuf, i32> {
