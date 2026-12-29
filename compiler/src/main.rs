@@ -2,6 +2,7 @@ mod ast;
 mod checker;
 mod codegen_c;
 mod diagnostic;
+mod formatter;
 mod interp;
 mod lexer;
 mod parser;
@@ -34,6 +35,9 @@ fn main() {
         "run" => cmd_run(rest),
         "build" => cmd_build(rest),
         "check" => cmd_check(rest),
+        "fmt" => cmd_fmt(rest),
+        "new" => cmd_new(rest),
+        "init" => cmd_init(rest),
         "version" | "--version" | "-v" => {
             println!("rump {}", VERSION);
             Ok(())
@@ -70,7 +74,6 @@ fn cmd_run(args: &[String]) -> Result<(), i32> {
     })?;
 
     if exit_code != 0 {
-        // For `run`, propagate non-zero as process exit code.
         return Err(exit_code);
     }
     Ok(())
@@ -150,7 +153,6 @@ fn cmd_build(args: &[String]) -> Result<(), i32> {
         let mut cmd = Command::new(&cc);
         cmd.arg(&c_path).arg("-O2").arg("-o").arg(&exe_path);
 
-        // Some Windows toolchains (e.g. MSYS2) need their bin directory on PATH.
         if let Some(parent) = Path::new(&cc).parent() {
             let mut paths = vec![parent.to_path_buf()];
             if let Some(existing) = env::var_os("PATH") {
@@ -187,6 +189,150 @@ fn cmd_check(args: &[String]) -> Result<(), i32> {
     let source = read_source(&file)?;
     let _program = parse_and_check(&file, &source)?;
     println!("ok: {}", file.display());
+    Ok(())
+}
+
+fn cmd_fmt(args: &[String]) -> Result<(), i32> {
+    let mut write = false;
+    let mut input: Option<PathBuf> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--write" | "-w" => write = true,
+            "--help" | "-h" => {
+                println!("Usage: rump fmt <file.rump> [--write]");
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option '{}'", other);
+                return Err(1);
+            }
+            _ => {
+                if input.is_some() {
+                    eprintln!("error: multiple input files are not supported yet");
+                    return Err(1);
+                }
+                input = Some(PathBuf::from(arg));
+            }
+        }
+    }
+
+    let file = input.ok_or_else(|| {
+        eprintln!("error: missing input file");
+        eprintln!("Usage: rump fmt <file.rump> [--write]");
+        1i32
+    })?;
+
+    let source = read_source(&file)?;
+    let tokens = Lexer::new(&source).tokenize().map_err(|diags| {
+        eprintln!("{}", render_diagnostics(&diags, &file.display().to_string(), &source));
+        1i32
+    })?;
+    let program = Parser::new(tokens).parse_program().map_err(|diags| {
+        eprintln!("{}", render_diagnostics(&diags, &file.display().to_string(), &source));
+        1i32
+    })?;
+
+    let formatted = formatter::format_program(&program);
+
+    if write {
+        fs::write(&file, &formatted).map_err(|e| {
+            eprintln!("error: failed to write '{}': {}", file.display(), e);
+            1i32
+        })?;
+        println!("formatted: {}", file.display());
+    } else {
+        print!("{}", formatted);
+    }
+
+    Ok(())
+}
+
+fn cmd_new(args: &[String]) -> Result<(), i32> {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        println!("Usage: rump new <name>");
+        if args.is_empty() {
+            return Err(1);
+        }
+        return Ok(());
+    }
+
+    let name = &args[0];
+    let dir = PathBuf::from(name);
+    if dir.exists() {
+        eprintln!("error: path '{}' already exists", dir.display());
+        return Err(1);
+    }
+
+    fs::create_dir_all(dir.join("src")).map_err(|e| {
+        eprintln!("error: failed to create project directory: {}", e);
+        1
+    })?;
+
+    let manifest = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[target]\nkind = \"bin\"\n",
+        name
+    );
+    fs::write(dir.join("rump.toml"), manifest).map_err(|e| {
+        eprintln!("error: failed to write rump.toml: {}", e);
+        1
+    })?;
+
+    let main_src = "mod main\n\nfn main() -> i32 {\n    println(\"Hello, RUMP\")\n    return 0\n}\n";
+    fs::write(dir.join("src").join("main.rump"), main_src).map_err(|e| {
+        eprintln!("error: failed to write src/main.rump: {}", e);
+        1
+    })?;
+
+    println!("created project '{}'", name);
+    Ok(())
+}
+
+fn cmd_init(args: &[String]) -> Result<(), i32> {
+    if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") {
+        println!("Usage: rump init");
+        return Ok(());
+    }
+
+    let cwd = env::current_dir().map_err(|e| {
+        eprintln!("error: failed to get current directory: {}", e);
+        1
+    })?;
+    let name = cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rump_project");
+
+    let manifest_path = cwd.join("rump.toml");
+    if manifest_path.exists() {
+        eprintln!("error: rump.toml already exists in this directory");
+        return Err(1);
+    }
+
+    fs::create_dir_all(cwd.join("src")).map_err(|e| {
+        eprintln!("error: failed to create src directory: {}", e);
+        1
+    })?;
+
+    let manifest = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[target]\nkind = \"bin\"\n",
+        name
+    );
+    fs::write(&manifest_path, manifest).map_err(|e| {
+        eprintln!("error: failed to write rump.toml: {}", e);
+        1
+    })?;
+
+    let main_path = cwd.join("src").join("main.rump");
+    if !main_path.exists() {
+        let main_src = "mod main\n\nfn main() -> i32 {\n    println(\"Hello, RUMP\")\n    return 0\n}\n";
+        fs::write(&main_path, main_src).map_err(|e| {
+            eprintln!("error: failed to write src/main.rump: {}", e);
+            1
+        })?;
+    }
+
+    println!("initialized RUMP project in {}", cwd.display());
     Ok(())
 }
 
@@ -286,13 +432,17 @@ fn print_help() {
     println!("  run <file.rump>                 Run a RUMP source file");
     println!("  build <file.rump> [-o <out>]    Build a native executable (C backend)");
     println!("  check <file.rump>               Parse and type-check a source file");
+    println!("  fmt <file.rump> [--write]       Format a RUMP source file");
+    println!("  new <name>                      Create a new RUMP project");
+    println!("  init                            Initialize a RUMP project in the current directory");
     println!("  version                         Show compiler version");
     println!("  help                            Show this help");
     println!();
     println!("Examples:");
     println!("  rump run examples/hello.rump");
     println!("  rump build examples/fibonacci.rump -o fib");
-    println!("  rump check examples/fibonacci.rump");
+    println!("  rump fmt examples/hello.rump --write");
+    println!("  rump new my_app");
 }
 
 fn print_run_help() {
