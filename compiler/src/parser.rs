@@ -648,26 +648,13 @@ impl Parser {
 
     fn parse_ident_or_path_or_struct(&mut self) -> Result<Expr, Diagnostic> {
         let first = self.expect_ident("E1037", "expected identifier")?;
-        let mut path = vec![first.0.clone()];
-        let mut span = first.1;
 
-        while self.eat(&TokenKind::Dot) {
-            // lookahead: if next is ident and after that is '{', it could be path struct lit
-            let name = self.expect_ident("E1038", "expected name after '.'")?;
-            path.push(name.0);
-            span = self.span_from(span, name.1);
+        // Struct literal: Name { field: expr, ... }
+        if self.check(&TokenKind::LBrace) && self.looks_like_struct_lit() {
+            return self.parse_struct_lit(vec![first.0.clone()], first.1);
         }
 
-        // Struct literal: Path { field: expr, ... }
-        if path.len() >= 1 && self.check(&TokenKind::LBrace) && self.looks_like_struct_lit() {
-            return self.parse_struct_lit(path, span);
-        }
-
-        if path.len() == 1 {
-            Ok(Expr::new(ExprKind::Ident(path.remove(0)), span))
-        } else {
-            Ok(Expr::new(ExprKind::Path(path), span))
-        }
+        Ok(Expr::new(ExprKind::Ident(first.0), first.1))
     }
 
     fn looks_like_struct_lit(&self) -> bool {

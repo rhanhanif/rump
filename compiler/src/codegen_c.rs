@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diagnostic::{Diagnostic, Span};
@@ -7,22 +7,32 @@ pub struct CCodegen {
     output: String,
     indent: usize,
     functions: HashSet<String>,
-    tmp_counter: usize,
+    function_returns: HashMap<String, String>,
+    struct_types: HashMap<String, Vec<(String, String)>>, // name -> [(field, c_type)]
+    scopes: Vec<HashMap<String, String>>, // var name -> C type
 }
 
 impl CCodegen {
     pub fn new(program: &Program) -> Self {
         let mut functions = HashSet::new();
+        let mut function_returns = HashMap::new();
         for item in &program.items {
             if let Item::Function(f) = item {
                 functions.insert(f.name.clone());
+                let ret = match &f.return_type {
+                    Some(t) => c_type(t).unwrap_or_else(|_| "int64_t".to_string()),
+                    None => "void".to_string(),
+                };
+                function_returns.insert(f.name.clone(), ret);
             }
         }
         Self {
             output: String::new(),
             indent: 0,
             functions,
-            tmp_counter: 0,
+            function_returns,
+            struct_types: HashMap::new(),
+            scopes: vec![HashMap::new()],
         }
     }
 
@@ -41,6 +51,24 @@ impl CCodegen {
         self.emit_line("static void rump_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }");
         self.emit_line("static void rump_println_string(const char* v) { printf(\"%s\\n\", v); }");
         self.emit_line("");
+
+        // type declarations
+        for item in &program.items {
+            if let Item::Type(t) = item {
+                let mut fields = Vec::new();
+                self.emit_line(&format!("typedef struct {} {{", c_ident(&t.name)));
+                self.indent += 1;
+                for f in &t.fields {
+                    let cty = c_type(&f.ty)?;
+                    self.emit_line(&format!("{} {};", cty, c_ident(&f.name)));
+                    fields.push((f.name.clone(), cty));
+                }
+                self.indent -= 1;
+                self.emit_line(&format!("}} {};", c_ident(&t.name)));
+                self.emit_line("");
+                self.struct_types.insert(t.name.clone(), fields);
+            }
+        }
 
         // forward declarations
         for item in &program.items {
@@ -68,7 +96,6 @@ impl CCodegen {
         if self.functions.contains("main") {
             self.emit_line("int main(void) {");
             self.indent += 1;
-            // If RUMP main returns i32, use it. Otherwise call and return 0.
             let main_ret_is_i32 = program.items.iter().any(|item| match item {
                 Item::Function(f) if f.name == "main" => matches!(&f.return_type, Some(TypeRef::Named(n)) if n == "i32" || n == "i64"),
                 _ => false,
@@ -97,12 +124,14 @@ impl CCodegen {
         let sig = self.function_signature(f)?;
         self.emit_line(&format!("{} {{", sig));
         self.indent += 1;
+        self.push_scope();
+        for p in &f.params {
+            self.define_var(p.name.clone(), c_type(&p.ty)?);
+        }
         for stmt in &f.body.stmts {
             self.emit_stmt(stmt)?;
         }
-        if f.return_type.is_none() {
-            // ensure void functions end cleanly
-        }
+        self.pop_scope();
         self.indent -= 1;
         self.emit_line("}");
         Ok(())
@@ -135,6 +164,7 @@ impl CCodegen {
                 } else {
                     self.infer_c_type(&s.value)
                 };
+                self.define_var(s.name.clone(), ty.clone());
                 self.emit_line(&format!("{} {} = {};", ty, c_ident(&s.name), value));
             }
             Stmt::Assign(s) => {
@@ -231,6 +261,21 @@ impl CCodegen {
                 let name = match &callee.kind {
                     ExprKind::Ident(n) => n.clone(),
                     ExprKind::Path(parts) => parts.join("."),
+                    ExprKind::Field { object, name } => {
+                        if let ExprKind::Ident(base) = &object.kind {
+                            format!("{}.{}", base, name)
+                        } else if let ExprKind::Path(parts) = &object.kind {
+                            let mut p = parts.clone();
+                            p.push(name.clone());
+                            p.join(".")
+                        } else {
+                            return Err(Diagnostic::error(
+                                "E4001",
+                                "unsupported callee in C backend v0",
+                                callee.span,
+                            ));
+                        }
+                    }
                     _ => {
                         return Err(Diagnostic::error(
                             "E4001",
@@ -285,16 +330,19 @@ impl CCodegen {
                 let v = self.emit_expr(inner)?;
                 Ok(format!("({})", v))
             }
-            ExprKind::Field { .. } => Err(Diagnostic::error(
-                "E4002",
-                "field access is not supported by the C backend v0",
-                expr.span,
-            )),
-            ExprKind::StructLit { .. } => Err(Diagnostic::error(
-                "E4003",
-                "struct literals are not supported by the C backend v0",
-                expr.span,
-            )),
+            ExprKind::Field { object, name } => {
+                let obj = self.emit_expr(object)?;
+                Ok(format!("{}.{}", obj, c_ident(name)))
+            }
+            ExprKind::StructLit { path, fields } => {
+                let type_name = path.join(".");
+                let mut out_fields = Vec::new();
+                for (name, value) in fields {
+                    let v = self.emit_expr(value)?;
+                    out_fields.push(format!(".{} = {}", c_ident(name), v));
+                }
+                Ok(format!("({}){{ {} }}", c_ident(&type_name), out_fields.join(", ")))
+            }
         }
     }
 
@@ -312,16 +360,50 @@ impl CCodegen {
         let func = match (ty.as_str(), newline) {
             ("int64_t", true) => "rump_println_i64",
             ("int64_t", false) => "rump_print_i64",
+            ("int32_t", true) => "rump_println_i64",
+            ("int32_t", false) => "rump_print_i64",
             ("double", true) => "rump_println_f64",
             ("double", false) => "rump_print_f64",
             ("bool", true) => "rump_println_bool",
             ("bool", false) => "rump_print_bool",
             ("const char*", true) => "rump_println_string",
             ("const char*", false) => "rump_print_string",
-            _ if newline => "rump_println_i64",
-            _ => "rump_print_i64",
+            _ => {
+                return Err(Diagnostic::error(
+                    "E4005",
+                    format!("printing type '{}' is not supported by the C backend v0", ty),
+                    span,
+                ));
+            }
         };
+        if (func == "rump_println_i64" || func == "rump_print_i64") && ty == "int32_t" {
+            return Ok(format!("{}((int64_t){})", func, value));
+        }
         Ok(format!("{}({})", func, value))
+    }
+
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn define_var(&mut self, name: String, ty: String) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, ty);
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<String> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(ty) = scope.get(name) {
+                return Some(ty.clone());
+            }
+        }
+        None
     }
 
     fn infer_c_type(&self, expr: &Expr) -> String {
@@ -331,6 +413,7 @@ impl CCodegen {
             ExprKind::Bool(_) => "bool".to_string(),
             ExprKind::String(_) => "const char*".to_string(),
             ExprKind::Char(_) => "char".to_string(),
+            ExprKind::Ident(name) => self.lookup_var(name).unwrap_or_else(|| "int64_t".to_string()),
             ExprKind::Binary { op, left, .. } => match op {
                 BinaryOp::Eq
                 | BinaryOp::NotEq
@@ -347,7 +430,42 @@ impl CCodegen {
                 UnaryOp::Neg => self.infer_c_type(expr),
             },
             ExprKind::Group(inner) => self.infer_c_type(inner),
-            _ => "int64_t".to_string(),
+            ExprKind::StructLit { path, .. } => c_ident(&path.join(".")),
+            ExprKind::Field { object, name } => {
+                let obj_ty = self.infer_c_type(object);
+                if let Some(fields) = self.struct_types.get(&obj_ty) {
+                    for (fname, fty) in fields {
+                        if fname == name {
+                            return fty.clone();
+                        }
+                    }
+                }
+                "int64_t".to_string()
+            }
+            ExprKind::Call { callee, .. } => {
+                let name = match &callee.kind {
+                    ExprKind::Ident(n) => n.clone(),
+                    ExprKind::Path(parts) => parts.join("."),
+                    ExprKind::Field { object, name } => {
+                        if let ExprKind::Ident(base) = &object.kind {
+                            format!("{}.{}", base, name)
+                        } else if let ExprKind::Path(parts) = &object.kind {
+                            let mut p = parts.clone();
+                            p.push(name.clone());
+                            p.join(".")
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => String::new(),
+                };
+                if name == "println" || name == "print" || name == "io.println" || name == "io.print" {
+                    "void".to_string()
+                } else {
+                    self.function_returns.get(&name).cloned().unwrap_or_else(|| "int64_t".to_string())
+                }
+            }
+            ExprKind::Path(_) => "int64_t".to_string(),
         }
     }
 
@@ -378,7 +496,7 @@ fn c_type(t: &TypeRef) -> Result<String, Diagnostic> {
             "char" => "char".to_string(),
             "usize" => "size_t".to_string(),
             "isize" => "ptrdiff_t".to_string(),
-            _ => "int64_t".to_string(),
+            _ => c_ident(name),
         }),
         TypeRef::Unit => Ok("void".to_string()),
         TypeRef::Ptr { mutable, inner } => {
@@ -410,9 +528,10 @@ fn c_fn_name(name: &str) -> String {
 }
 
 fn c_ident(name: &str) -> String {
-    // avoid C keywords in a minimal way
     match name {
-        "int" | "char" | "float" | "double" | "return" | "if" | "else" | "while" | "for" | "void" => format!("r_{}", name),
+        "int" | "char" | "float" | "double" | "return" | "if" | "else" | "while" | "for" | "void"
+        | "struct" | "typedef" | "const" | "static" | "break" | "continue" | "switch" | "case"
+        | "default" | "signed" | "unsigned" | "long" | "short" => format!("r_{}", name),
         _ => name.to_string(),
     }
 }

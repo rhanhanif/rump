@@ -52,11 +52,18 @@ fn type_from_ref(t: &TypeRef) -> Type {
 struct FnSig {
     params: Vec<Type>,
     ret: Type,
-    span: Span,
+    _span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct TypeDef {
+    fields: HashMap<String, Type>,
+    _span: Span,
 }
 
 pub struct Checker {
     functions: HashMap<String, FnSig>,
+    types: HashMap<String, TypeDef>,
     scopes: Vec<HashMap<String, Type>>,
     current_return: Type,
     errors: Vec<Diagnostic>,
@@ -66,6 +73,7 @@ impl Checker {
     pub fn new() -> Self {
         Self {
             functions: HashMap::new(),
+            types: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_return: Type::Unit,
             errors: Vec::new(),
@@ -77,9 +85,9 @@ impl Checker {
         self.functions.insert(
             "println".to_string(),
             FnSig {
-                params: vec![Type::Unknown], // variadic-like in MVP
+                params: vec![Type::Unknown],
                 ret: Type::Unit,
-                span: Span::point(0, 0),
+                _span: Span::point(0, 0),
             },
         );
         self.functions.insert(
@@ -87,16 +95,41 @@ impl Checker {
             FnSig {
                 params: vec![Type::Unknown],
                 ret: Type::Unit,
-                span: Span::point(0, 0),
+                _span: Span::point(0, 0),
             },
         );
 
-        // collect signatures
+        // collect type defs
+        for item in &program.items {
+            if let Item::Type(t) = item {
+                if self.types.contains_key(&t.name) {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!("duplicate type '{}'", t.name),
+                        t.span,
+                    ));
+                    continue;
+                }
+                let mut fields = HashMap::new();
+                for f in &t.fields {
+                    fields.insert(f.name.clone(), type_from_ref(&f.ty));
+                }
+                self.types.insert(
+                    t.name.clone(),
+                    TypeDef {
+                        fields,
+                        _span: t.span,
+                    },
+                );
+            }
+        }
+
+        // collect function signatures
         for item in &program.items {
             if let Item::Function(f) = item {
                 if self.functions.contains_key(&f.name) {
                     self.errors.push(Diagnostic::error(
-                        "E2001",
+                        "E2002",
                         format!("duplicate function '{}'", f.name),
                         f.span,
                     ));
@@ -113,7 +146,7 @@ impl Checker {
                     FnSig {
                         params,
                         ret,
-                        span: f.span,
+                        _span: f.span,
                     },
                 );
             }
@@ -181,7 +214,7 @@ impl Checker {
                     self.expect_type(&var_ty, &value_ty, s.value.span, "assignment");
                 } else {
                     self.errors.push(Diagnostic::error(
-                        "E2002",
+                        "E2003",
                         format!("unknown variable '{}'", s.name),
                         s.span,
                     ));
@@ -195,7 +228,7 @@ impl Checker {
                     self.expect_type(&expected, &value_ty, value.span, "return value");
                 } else if self.current_return != Type::Unit {
                     self.errors.push(Diagnostic::error(
-                        "E2003",
+                        "E2004",
                         format!(
                             "function expects return type '{}', but return has no value",
                             self.current_return.display()
@@ -208,7 +241,7 @@ impl Checker {
                 let cond_ty = self.check_expr(&s.condition);
                 if cond_ty != Type::Bool && cond_ty != Type::Unknown {
                     self.errors.push(Diagnostic::error(
-                        "E2004",
+                        "E2005",
                         format!("if condition must be 'bool', found '{}'", cond_ty.display()),
                         s.condition.span,
                     ));
@@ -222,7 +255,7 @@ impl Checker {
                 let cond_ty = self.check_expr(&s.condition);
                 if cond_ty != Type::Bool && cond_ty != Type::Unknown {
                     self.errors.push(Diagnostic::error(
-                        "E2005",
+                        "E2006",
                         format!("while condition must be 'bool', found '{}'", cond_ty.display()),
                         s.condition.span,
                     ));
@@ -248,7 +281,7 @@ impl Checker {
                     ty
                 } else {
                     self.errors.push(Diagnostic::error(
-                        "E2002",
+                        "E2003",
                         format!("unknown variable '{}'", name),
                         expr.span,
                     ));
@@ -256,13 +289,12 @@ impl Checker {
                 }
             }
             ExprKind::Path(parts) => {
-                // allow builtin paths like io.println
                 let full = parts.join(".");
                 if full == "io.println" || full == "io.print" {
                     Type::Unknown
                 } else {
                     self.errors.push(Diagnostic::error(
-                        "E2006",
+                        "E2007",
                         format!("unknown path '{}'", full),
                         expr.span,
                     ));
@@ -276,14 +308,30 @@ impl Checker {
                 let name = match &callee.kind {
                     ExprKind::Ident(n) => Some(n.clone()),
                     ExprKind::Path(parts) => Some(parts.join(".")),
+                    ExprKind::Field { object, name } => {
+                        if let ExprKind::Ident(base) = &object.kind {
+                            Some(format!("{}.{}", base, name))
+                        } else if let ExprKind::Path(parts) = &object.kind {
+                            let mut p = parts.clone();
+                            p.push(name.clone());
+                            Some(p.join("."))
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 };
 
                 if let Some(name) = name {
                     if let Some(sig) = self.functions.get(&name).cloned() {
-                        if sig.params.len() != args.len() && name != "println" && name != "print" && name != "io.println" && name != "io.print" {
+                        if sig.params.len() != args.len()
+                            && name != "println"
+                            && name != "print"
+                            && name != "io.println"
+                            && name != "io.print"
+                        {
                             self.errors.push(Diagnostic::error(
-                                "E2007",
+                                "E2008",
                                 format!(
                                     "function '{}' expects {} argument(s), found {}",
                                     name,
@@ -298,7 +346,7 @@ impl Checker {
                         Type::Unit
                     } else {
                         self.errors.push(Diagnostic::error(
-                            "E2008",
+                            "E2009",
                             format!("unknown function '{}'", name),
                             callee.span,
                         ));
@@ -316,21 +364,26 @@ impl Checker {
                         self.expect_type(&left_ty, &right_ty, expr.span, "binary operation");
                         left_ty
                     }
-                    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq => {
                         self.expect_type(&left_ty, &right_ty, expr.span, "comparison");
                         Type::Bool
                     }
                     BinaryOp::And | BinaryOp::Or => {
                         if left_ty != Type::Bool && left_ty != Type::Unknown {
                             self.errors.push(Diagnostic::error(
-                                "E2009",
+                                "E2010",
                                 "logical operator requires 'bool' operands",
                                 left.span,
                             ));
                         }
                         if right_ty != Type::Bool && right_ty != Type::Unknown {
                             self.errors.push(Diagnostic::error(
-                                "E2009",
+                                "E2010",
                                 "logical operator requires 'bool' operands",
                                 right.span,
                             ));
@@ -346,7 +399,7 @@ impl Checker {
                     UnaryOp::Not => {
                         if ty != Type::Bool && ty != Type::Unknown {
                             self.errors.push(Diagnostic::error(
-                                "E2010",
+                                "E2011",
                                 "logical '!' requires a bool value",
                                 inner.span,
                             ));
@@ -355,15 +408,74 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::Field { object, .. } => {
-                self.check_expr(object);
-                Type::Unknown
+            ExprKind::Field { object, name } => {
+                let obj_ty = self.check_expr(object);
+                if let Type::Named(type_name) = obj_ty {
+                    if let Some(type_def) = self.types.get(&type_name).cloned() {
+                        if let Some(field_ty) = type_def.fields.get(name) {
+                            return field_ty.clone();
+                        }
+                        self.errors.push(Diagnostic::error(
+                            "E2012",
+                            format!("type '{}' has no field '{}'", type_name, name),
+                            expr.span,
+                        ));
+                        return Type::Unknown;
+                    }
+                    self.errors.push(Diagnostic::error(
+                        "E2013",
+                        format!("unknown type '{}'", type_name),
+                        expr.span,
+                    ));
+                    Type::Unknown
+                } else if obj_ty == Type::Unknown {
+                    Type::Unknown
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2014",
+                        format!("type '{}' has no fields", obj_ty.display()),
+                        expr.span,
+                    ));
+                    Type::Unknown
+                }
             }
             ExprKind::StructLit { path, fields } => {
-                for (_, value) in fields {
-                    self.check_expr(value);
+                let type_name = path.join(".");
+                if let Some(type_def) = self.types.get(&type_name).cloned() {
+                    for (field_name, value) in fields {
+                        let value_ty = self.check_expr(value);
+                        if let Some(expected_ty) = type_def.fields.get(field_name) {
+                            self.expect_type(expected_ty, &value_ty, value.span, "struct field");
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E2015",
+                                format!("type '{}' has no field '{}'", type_name, field_name),
+                                value.span,
+                            ));
+                        }
+                    }
+                    // missing field check (basic)
+                    for field_name in type_def.fields.keys() {
+                        if !fields.iter().any(|(n, _)| n == field_name) {
+                            self.errors.push(Diagnostic::error(
+                                "E2016",
+                                format!("missing field '{}' for type '{}'", field_name, type_name),
+                                expr.span,
+                            ));
+                        }
+                    }
+                    Type::Named(type_name)
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2013",
+                        format!("unknown type '{}'", type_name),
+                        expr.span,
+                    ));
+                    for (_, value) in fields {
+                        self.check_expr(value);
+                    }
+                    Type::Unknown
                 }
-                Type::Named(path.join("."))
             }
             ExprKind::Group(inner) => self.check_expr(inner),
         }
@@ -375,7 +487,7 @@ impl Checker {
         }
         if expected != found {
             self.errors.push(Diagnostic::error(
-                "E2011",
+                "E2017",
                 format!(
                     "type mismatch in {}: expected '{}', found '{}'",
                     context,

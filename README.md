@@ -52,7 +52,9 @@ RUMP/
 
 ## Status
 
-Phase 0 is in progress. The language design baseline is being finalized before the compiler MVP implementation.
+Phase 0 is complete (design baseline + core spec v0 + bootstrap compiler MVP).
+
+Phase 1 is in progress (language features, type checking, and codegen improvements).
 
 ## License
 

@@ -10,18 +10,23 @@ pub enum Value {
     Bool(bool),
     String(String),
     Char(char),
+    Struct {
+        type_name: String,
+        fields: HashMap<String, Value>,
+    },
     Unit,
 }
 
 impl Value {
-    fn type_name(&self) -> &'static str {
+    fn type_name(&self) -> String {
         match self {
-            Value::I64(_) => "i32/i64",
-            Value::F64(_) => "f64",
-            Value::Bool(_) => "bool",
-            Value::String(_) => "string",
-            Value::Char(_) => "char",
-            Value::Unit => "unit",
+            Value::I64(_) => "i32/i64".to_string(),
+            Value::F64(_) => "f64".to_string(),
+            Value::Bool(_) => "bool".to_string(),
+            Value::String(_) => "string".to_string(),
+            Value::Char(_) => "char".to_string(),
+            Value::Struct { type_name, .. } => type_name.clone(),
+            Value::Unit => "unit".to_string(),
         }
     }
 
@@ -38,6 +43,19 @@ impl Value {
             Value::Bool(v) => v.to_string(),
             Value::String(v) => v.clone(),
             Value::Char(v) => v.to_string(),
+            Value::Struct { type_name, fields } => {
+                let mut parts: Vec<(String, String)> = fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.display()))
+                    .collect();
+                parts.sort_by(|a, b| a.0.cmp(&b.0));
+                let inner = parts
+                    .into_iter()
+                    .map(|(k, v)| format!("{}: {}", k, v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{} {{ {} }}", type_name, inner)
+            }
             Value::Unit => "()".to_string(),
         }
     }
@@ -58,7 +76,7 @@ struct Function {
 pub struct Interpreter {
     functions: HashMap<String, Function>,
     scopes: Vec<HashMap<String, Value>>,
-    output: Vec<String>,
+    _output: Vec<String>,
 }
 
 impl Interpreter {
@@ -85,7 +103,7 @@ impl Interpreter {
         Ok(Self {
             functions,
             scopes: vec![HashMap::new()],
-            output: Vec::new(),
+            _output: Vec::new(),
         })
     }
 
@@ -107,10 +125,6 @@ impl Interpreter {
                 Span::point(1, 1),
             )),
         }
-    }
-
-    pub fn take_output(&self) -> &[String] {
-        &self.output
     }
 
     fn call_function(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
@@ -246,13 +260,27 @@ impl Interpreter {
                 .lookup(name)
                 .ok_or_else(|| Diagnostic::error("E3009", format!("unknown variable '{}'", name), expr.span)),
             ExprKind::Path(parts) => {
-                // Allow path values only for builtin function references in call handling.
                 Ok(Value::String(parts.join(".")))
             }
             ExprKind::Call { callee, args } => {
                 let name = match &callee.kind {
                     ExprKind::Ident(n) => n.clone(),
                     ExprKind::Path(parts) => parts.join("."),
+                    ExprKind::Field { object, name } => {
+                        if let ExprKind::Ident(base) = &object.kind {
+                            format!("{}.{}", base, name)
+                        } else if let ExprKind::Path(parts) = &object.kind {
+                            let mut p = parts.clone();
+                            p.push(name.clone());
+                            p.join(".")
+                        } else {
+                            return Err(Diagnostic::error(
+                                "E3010",
+                                "callee must be a function name in v0",
+                                callee.span,
+                            ));
+                        }
+                    }
                     _ => {
                         return Err(Diagnostic::error(
                             "E3010",
@@ -275,7 +303,7 @@ impl Interpreter {
                             .collect::<Vec<_>>()
                             .join(" ");
                         println!("{}", line);
-                        self.output.push(line);
+                        self._output.push(line);
                         Ok(Value::Unit)
                     }
                     "print" | "io.print" => {
@@ -285,7 +313,7 @@ impl Interpreter {
                             .collect::<Vec<_>>()
                             .join(" ");
                         print!("{}", text);
-                        self.output.push(text);
+                        self._output.push(text);
                         Ok(Value::Unit)
                     }
                     _ => self.call_function(&name, values, expr.span),
@@ -310,16 +338,32 @@ impl Interpreter {
                     },
                 }
             }
-            ExprKind::Field { .. } => Err(Diagnostic::error(
-                "E3013",
-                "field access is not supported in the v0 interpreter yet",
-                expr.span,
-            )),
-            ExprKind::StructLit { .. } => Err(Diagnostic::error(
-                "E3014",
-                "struct literals are not supported in the v0 interpreter yet",
-                expr.span,
-            )),
+            ExprKind::Field { object, name } => {
+                let value = self.eval_expr(object)?;
+                match value {
+                    Value::Struct { fields, type_name } => fields.get(name).cloned().ok_or_else(|| {
+                        Diagnostic::error(
+                            "E3013",
+                            format!("type '{}' has no field '{}'", type_name, name),
+                            expr.span,
+                        )
+                    }),
+                    _ => Err(Diagnostic::error(
+                        "E3014",
+                        format!("cannot access field '{}' on '{}'", name, value.type_name()),
+                        expr.span,
+                    )),
+                }
+            }
+            ExprKind::StructLit { path, fields } => {
+                let type_name = path.join(".");
+                let mut values = HashMap::new();
+                for (name, value_expr) in fields {
+                    let value = self.eval_expr(value_expr)?;
+                    values.insert(name.clone(), value);
+                }
+                Ok(Value::Struct { type_name, fields: values })
+            }
             ExprKind::Group(inner) => self.eval_expr(inner),
         }
     }

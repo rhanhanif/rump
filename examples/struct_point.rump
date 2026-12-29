@@ -1,0 +1,22 @@
+﻿mod main
+
+type Point {
+    x: i32
+    y: i32
+}
+
+fn make_point(x: i32, y: i32) -> Point {
+    return Point{ x: x, y: y }
+}
+
+fn manhattan(p: Point) -> i32 {
+    return p.x + p.y
+}
+
+fn main() -> i32 {
+    let p = make_point(3, 4)
+    println(p.x)
+    println(p.y)
+    println(manhattan(p))
+    return 0
+}
