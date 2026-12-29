@@ -1,0 +1,29 @@
+# Local design notes (kept out of GitHub for now)
+/docs/
+
+# Build outputs
+/target/
+/build/
+/dist/
+/out/
+
+# Compiler/bootstrap artifacts
+*.exe
+*.obj
+*.o
+*.pdb
+*.dll
+*.lib
+*.so
+*.dylib
+*.a
+
+# Logs and temp
+*.log
+*.tmp
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
