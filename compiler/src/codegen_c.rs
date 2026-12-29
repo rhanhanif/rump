@@ -318,8 +318,12 @@ impl CCodegen {
             Stmt::Break(_) => self.emit_line("break;"),
             Stmt::Continue(_) => self.emit_line("continue;"),
             Stmt::Expr(s) => {
-                let expr = self.emit_expr(&s.expr)?;
-                self.emit_line(&format!("{};", expr));
+                if let Some((name, args)) = self.as_print_call(&s.expr) {
+                    self.emit_print_stmt(&name, args, s.expr.span)?;
+                } else {
+                    let expr = self.emit_expr(&s.expr)?;
+                    self.emit_line(&format!("{};", expr));
+                }
             }
         }
         Ok(())
@@ -619,6 +623,73 @@ impl CCodegen {
                 Ok(format!("({}){{ {} }}", c_ident(&type_name), out_fields.join(", ")))
             }
         }
+    }
+
+    fn as_print_call<'a>(&self, expr: &'a Expr) -> Option<(String, &'a [Expr])> {
+        if let ExprKind::Call { callee, args } = &expr.kind {
+            let name = match &callee.kind {
+                ExprKind::Ident(n) => n.clone(),
+                ExprKind::Path(parts) => parts.join("."),
+                ExprKind::Field { object, name } => {
+                    if let ExprKind::Ident(base) = &object.kind {
+                        format!("{}.{}", base, name)
+                    } else if let ExprKind::Path(parts) = &object.kind {
+                        let mut p = parts.clone();
+                        p.push(name.clone());
+                        p.join(".")
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            if name == "println" || name == "print" || name == "io.println" || name == "io.print" {
+                return Some((name, args.as_slice()));
+            }
+        }
+        None
+    }
+
+    fn emit_print_stmt(&mut self, name: &str, args: &[Expr], span: Span) -> Result<(), Diagnostic> {
+        let newline = name == "println" || name == "io.println";
+        if args.is_empty() {
+            if newline {
+                self.emit_line("printf(\"\\n\");");
+            }
+            return Ok(());
+        }
+
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.emit_line("printf(\" \");");
+            }
+            let value = self.emit_expr(arg)?;
+            let ty = self.infer_c_type(arg);
+            let func = match ty.as_str() {
+                "int64_t" => "rump_print_i64",
+                "int32_t" => "rump_print_i64",
+                "double" => "rump_print_f64",
+                "bool" => "rump_print_bool",
+                "const char*" => "rump_print_string",
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E4005",
+                        format!("printing type '{}' is not supported by the C backend v0", ty),
+                        span,
+                    ));
+                }
+            };
+            if func == "rump_print_i64" && ty == "int32_t" {
+                self.emit_line(&format!("{}((int64_t){});", func, value));
+            } else {
+                self.emit_line(&format!("{}({});", func, value));
+            }
+        }
+
+        if newline {
+            self.emit_line("printf(\"\\n\");");
+        }
+        Ok(())
     }
 
     fn emit_print_call(&mut self, args: &[Expr], newline: bool, span: Span) -> Result<String, Diagnostic> {

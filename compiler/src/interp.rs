@@ -79,6 +79,8 @@ impl Value {
 enum Control {
     None,
     Return(Value),
+    Break,
+    Continue,
 }
 
 #[derive(Clone)]
@@ -195,6 +197,8 @@ impl Interpreter {
         match control {
             Control::Return(v) => Ok(v),
             Control::None => Ok(Value::Unit),
+            Control::Break => Err(Diagnostic::error("E3028", "'break' used outside of a loop", span)),
+            Control::Continue => Err(Diagnostic::error("E3029", "'continue' used outside of a loop", span)),
         }
     }
 
@@ -202,9 +206,12 @@ impl Interpreter {
         self.push_scope();
         for stmt in &block.stmts {
             let control = self.exec_stmt(stmt)?;
-            if matches!(control, Control::Return(_)) {
-                self.pop_scope();
-                return Ok(control);
+            match control {
+                Control::Return(_) | Control::Break | Control::Continue => {
+                    self.pop_scope();
+                    return Ok(control);
+                }
+                Control::None => {}
             }
         }
         self.pop_scope();
@@ -261,8 +268,11 @@ impl Interpreter {
                     match cond {
                         Value::Bool(true) => {
                             let control = self.exec_block(&s.body)?;
-                            if matches!(control, Control::Return(_)) {
-                                return Ok(control);
+                            match control {
+                                Control::Return(_) => return Ok(control),
+                                Control::Break => break,
+                                Control::Continue => continue,
+                                Control::None => {}
                             }
                         }
                         Value::Bool(false) => break,
@@ -296,8 +306,8 @@ impl Interpreter {
                     s.span,
                 ))
             }
-            Stmt::Break(_) => Ok(Control::None), // MVP: not fully implemented
-            Stmt::Continue(_) => Ok(Control::None), // MVP: not fully implemented
+            Stmt::Break(_) => Ok(Control::Break),
+            Stmt::Continue(_) => Ok(Control::Continue),
             Stmt::Expr(s) => {
                 self.eval_expr(&s.expr)?;
                 Ok(Control::None)
