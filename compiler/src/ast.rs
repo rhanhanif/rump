@@ -23,6 +23,7 @@ pub struct UseDecl {
 pub enum Item {
     Function(FnDecl),
     Type(TypeDecl),
+    Enum(EnumDecl),
     Const(ConstDecl),
 }
 
@@ -57,6 +58,21 @@ pub struct FieldDecl {
     pub is_pub: bool,
     pub name: String,
     pub ty: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<TypeRef>,
     pub span: Span,
 }
 
@@ -100,6 +116,7 @@ pub enum Stmt {
     Return(ReturnStmt),
     If(IfStmt),
     While(WhileStmt),
+    Match(MatchStmt),
     Break(Span),
     Continue(Span),
     Expr(ExprStmt),
@@ -140,6 +157,35 @@ pub struct WhileStmt {
     pub condition: Expr,
     pub body: Block,
     pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchStmt {
+    pub expr: Expr,
+    pub arms: Vec<MatchArm>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard(Span),
+    Int(i64, Span),
+    Bool(bool, Span),
+    String(String, Span),
+    Binding(String, Span),
+    Path(Vec<String>, Span),
+    Variant {
+        path: Vec<String>,
+        fields: Vec<Pattern>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]

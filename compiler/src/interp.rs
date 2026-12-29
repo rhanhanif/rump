@@ -14,6 +14,11 @@ pub enum Value {
         type_name: String,
         fields: HashMap<String, Value>,
     },
+    Enum {
+        enum_name: String,
+        variant: String,
+        values: Vec<Value>,
+    },
     Unit,
 }
 
@@ -26,6 +31,7 @@ impl Value {
             Value::String(_) => "string".to_string(),
             Value::Char(_) => "char".to_string(),
             Value::Struct { type_name, .. } => type_name.clone(),
+            Value::Enum { enum_name, .. } => enum_name.clone(),
             Value::Unit => "unit".to_string(),
         }
     }
@@ -56,6 +62,14 @@ impl Value {
                     .join(", ");
                 format!("{} {{ {} }}", type_name, inner)
             }
+            Value::Enum { enum_name, variant, values } => {
+                if values.is_empty() {
+                    format!("{}.{}", enum_name, variant)
+                } else {
+                    let inner = values.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ");
+                    format!("{}.{}({})", enum_name, variant, inner)
+                }
+            }
             Value::Unit => "()".to_string(),
         }
     }
@@ -73,8 +87,15 @@ struct Function {
     body: Block,
 }
 
+#[derive(Clone)]
+struct EnumInfo {
+    variants: HashMap<String, usize>, // variant name -> arity
+}
+
 pub struct Interpreter {
     functions: HashMap<String, Function>,
+    enums: HashMap<String, EnumInfo>,
+    variant_index: HashMap<String, String>, // variant -> enum name
     scopes: Vec<HashMap<String, Value>>,
     _output: Vec<String>,
 }
@@ -82,6 +103,20 @@ pub struct Interpreter {
 impl Interpreter {
     pub fn new(program: &Program) -> Result<Self, Diagnostic> {
         let mut functions = HashMap::new();
+        let mut enums = HashMap::new();
+        let mut variant_index = HashMap::new();
+
+        for item in &program.items {
+            if let Item::Enum(e) = item {
+                let mut variants = HashMap::new();
+                for v in &e.variants {
+                    variants.insert(v.name.clone(), v.fields.len());
+                    variant_index.insert(v.name.clone(), e.name.clone());
+                }
+                enums.insert(e.name.clone(), EnumInfo { variants });
+            }
+        }
+
         for item in &program.items {
             if let Item::Function(f) = item {
                 if functions.contains_key(&f.name) {
@@ -102,6 +137,8 @@ impl Interpreter {
         }
         Ok(Self {
             functions,
+            enums,
+            variant_index,
             scopes: vec![HashMap::new()],
             _output: Vec::new(),
         })
@@ -240,12 +277,98 @@ impl Interpreter {
                 }
                 Ok(Control::None)
             }
+            Stmt::Match(s) => {
+                let value = self.eval_expr(&s.expr)?;
+                for arm in &s.arms {
+                    if let Some(bindings) = self.match_pattern(&arm.pattern, &value) {
+                        self.push_scope();
+                        for (name, val) in bindings {
+                            self.define(name, val);
+                        }
+                        let control = self.exec_block(&arm.body)?;
+                        self.pop_scope();
+                        return Ok(control);
+                    }
+                }
+                Err(Diagnostic::error(
+                    "E3015",
+                    "non-exhaustive match: no arm matched the value",
+                    s.span,
+                ))
+            }
             Stmt::Break(_) => Ok(Control::None), // MVP: not fully implemented
             Stmt::Continue(_) => Ok(Control::None), // MVP: not fully implemented
             Stmt::Expr(s) => {
                 self.eval_expr(&s.expr)?;
                 Ok(Control::None)
             }
+        }
+    }
+
+    fn match_pattern(&self, pattern: &Pattern, value: &Value) -> Option<Vec<(String, Value)>> {
+        match pattern {
+            Pattern::Wildcard(_) => Some(Vec::new()),
+            Pattern::Int(n, _) => match value {
+                Value::I64(v) if v == n => Some(Vec::new()),
+                _ => None,
+            },
+            Pattern::Bool(b, _) => match value {
+                Value::Bool(v) if v == b => Some(Vec::new()),
+                _ => None,
+            },
+            Pattern::String(s, _) => match value {
+                Value::String(v) if v == s => Some(Vec::new()),
+                _ => None,
+            },
+            Pattern::Binding(name, _) => Some(vec![(name.clone(), value.clone())]),
+            Pattern::Path(path, _) => {
+                let (enum_name, variant_name) = self.resolve_variant_pattern_name(path)?;
+                match value {
+                    Value::Enum {
+                        enum_name: ve,
+                        variant,
+                        values,
+                    } if ve == &enum_name && variant == &variant_name && values.is_empty() => Some(Vec::new()),
+                    _ => None,
+                }
+            }
+            Pattern::Variant { path, fields, .. } => {
+                let (enum_name, variant_name) = self.resolve_variant_pattern_name(path)?;
+                match value {
+                    Value::Enum {
+                        enum_name: ve,
+                        variant,
+                        values,
+                    } if ve == &enum_name && variant == &variant_name && values.len() == fields.len() => {
+                        let mut bindings = Vec::new();
+                        for (pat, val) in fields.iter().zip(values.iter()) {
+                            let mut sub = self.match_pattern(pat, val)?;
+                            bindings.append(&mut sub);
+                        }
+                        Some(bindings)
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn resolve_variant_pattern_name(&self, path: &[String]) -> Option<(String, String)> {
+        if path.len() == 2 {
+            let enum_name = &path[0];
+            let variant_name = &path[1];
+            if let Some(info) = self.enums.get(enum_name) {
+                if info.variants.contains_key(variant_name) {
+                    return Some((enum_name.clone(), variant_name.clone()));
+                }
+            }
+            None
+        } else if path.len() == 1 {
+            let variant_name = &path[0];
+            let enum_name = self.variant_index.get(variant_name)?;
+            return Some((enum_name.clone(), variant_name.clone()));
+        } else {
+            None
         }
     }
 
@@ -263,6 +386,32 @@ impl Interpreter {
                 Ok(Value::String(parts.join(".")))
             }
             ExprKind::Call { callee, args } => {
+                // enum variant constructor: Enum.Variant(args)
+                if let Some((enum_name, variant_name, arity)) = self.resolve_enum_constructor(callee) {
+                    if arity != args.len() {
+                        return Err(Diagnostic::error(
+                            "E3016",
+                            format!(
+                                "variant '{}.{}' expects {} argument(s), found {}",
+                                enum_name,
+                                variant_name,
+                                arity,
+                                args.len()
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    let mut values = Vec::new();
+                    for arg in args {
+                        values.push(self.eval_expr(arg)?);
+                    }
+                    return Ok(Value::Enum {
+                        enum_name,
+                        variant: variant_name,
+                        values,
+                    });
+                }
+
                 let name = match &callee.kind {
                     ExprKind::Ident(n) => n.clone(),
                     ExprKind::Path(parts) => parts.join("."),
@@ -339,6 +488,26 @@ impl Interpreter {
                 }
             }
             ExprKind::Field { object, name } => {
+                // Enum unit variant: Enum.Variant
+                if let ExprKind::Ident(enum_name) = &object.kind {
+                    if let Some(info) = self.enums.get(enum_name) {
+                        if let Some(arity) = info.variants.get(name) {
+                            if *arity != 0 {
+                                return Err(Diagnostic::error(
+                                    "E3017",
+                                    format!("variant '{}.{}' expects payload fields", enum_name, name),
+                                    expr.span,
+                                ));
+                            }
+                            return Ok(Value::Enum {
+                                enum_name: enum_name.clone(),
+                                variant: name.clone(),
+                                values: Vec::new(),
+                            });
+                        }
+                    }
+                }
+
                 let value = self.eval_expr(object)?;
                 match value {
                     Value::Struct { fields, type_name } => fields.get(name).cloned().ok_or_else(|| {
@@ -368,6 +537,28 @@ impl Interpreter {
         }
     }
 
+    fn resolve_enum_constructor(&self, callee: &Expr) -> Option<(String, String, usize)> {
+        match &callee.kind {
+            ExprKind::Field { object, name } => {
+                if let ExprKind::Ident(enum_name) = &object.kind {
+                    if let Some(info) = self.enums.get(enum_name) {
+                        if let Some(arity) = info.variants.get(name) {
+                            return Some((enum_name.clone(), name.clone(), *arity));
+                        }
+                    }
+                }
+                None
+            }
+            ExprKind::Ident(name) => {
+                let enum_name = self.variant_index.get(name)?;
+                let info = self.enums.get(enum_name)?;
+                let arity = info.variants.get(name)?;
+                Some((enum_name.clone(), name.clone(), *arity))
+            }
+            _ => None,
+        }
+    }
+
     fn eval_binary(&self, op: BinaryOp, left: Value, right: Value, span: Span) -> Result<Value, Diagnostic> {
         match op {
             BinaryOp::Add => match (left, right) {
@@ -377,7 +568,7 @@ impl Interpreter {
                 (Value::String(a), b) => Ok(Value::String(a + &b.display())),
                 (a, Value::String(b)) => Ok(Value::String(a.display() + &b)),
                 (a, b) => Err(Diagnostic::error(
-                    "E3015",
+                    "E3018",
                     format!("'+' not supported for '{}' and '{}'", a.type_name(), b.type_name()),
                     span,
                 )),
@@ -385,23 +576,23 @@ impl Interpreter {
             BinaryOp::Sub => match (left, right) {
                 (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a - b)),
                 (Value::F64(a), Value::F64(b)) => Ok(Value::F64(a - b)),
-                _ => Err(Diagnostic::error("E3016", "'-' expects numeric operands", span)),
+                _ => Err(Diagnostic::error("E3019", "'-' expects numeric operands", span)),
             },
             BinaryOp::Mul => match (left, right) {
                 (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a * b)),
                 (Value::F64(a), Value::F64(b)) => Ok(Value::F64(a * b)),
-                _ => Err(Diagnostic::error("E3017", "'*' expects numeric operands", span)),
+                _ => Err(Diagnostic::error("E3020", "'*' expects numeric operands", span)),
             },
             BinaryOp::Div => match (left, right) {
-                (Value::I64(_), Value::I64(0)) => Err(Diagnostic::error("E3018", "division by zero", span)),
+                (Value::I64(_), Value::I64(0)) => Err(Diagnostic::error("E3021", "division by zero", span)),
                 (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a / b)),
                 (Value::F64(a), Value::F64(b)) => Ok(Value::F64(a / b)),
-                _ => Err(Diagnostic::error("E3019", "'/' expects numeric operands", span)),
+                _ => Err(Diagnostic::error("E3022", "'/' expects numeric operands", span)),
             },
             BinaryOp::Mod => match (left, right) {
-                (Value::I64(_), Value::I64(0)) => Err(Diagnostic::error("E3020", "modulo by zero", span)),
+                (Value::I64(_), Value::I64(0)) => Err(Diagnostic::error("E3023", "modulo by zero", span)),
                 (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a % b)),
-                _ => Err(Diagnostic::error("E3021", "'%' expects integer operands", span)),
+                _ => Err(Diagnostic::error("E3024", "'%' expects integer operands", span)),
             },
             BinaryOp::Eq => Ok(Value::Bool(self.eq_value(&left, &right))),
             BinaryOp::NotEq => Ok(Value::Bool(!self.eq_value(&left, &right))),
@@ -411,11 +602,11 @@ impl Interpreter {
             BinaryOp::GtEq => self.cmp_numeric(left, right, span, |a, b| a >= b, |a, b| a >= b),
             BinaryOp::And => match (left, right) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
-                _ => Err(Diagnostic::error("E3022", "'&&' expects bool operands", span)),
+                _ => Err(Diagnostic::error("E3025", "'&&' expects bool operands", span)),
             },
             BinaryOp::Or => match (left, right) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
-                _ => Err(Diagnostic::error("E3023", "'||' expects bool operands", span)),
+                _ => Err(Diagnostic::error("E3026", "'||' expects bool operands", span)),
             },
         }
     }
@@ -443,7 +634,7 @@ impl Interpreter {
         match (left, right) {
             (Value::I64(a), Value::I64(b)) => Ok(Value::Bool(cmp_i(a, b))),
             (Value::F64(a), Value::F64(b)) => Ok(Value::Bool(cmp_f(a, b))),
-            _ => Err(Diagnostic::error("E3024", "comparison expects numeric operands of the same type", span)),
+            _ => Err(Diagnostic::error("E3027", "comparison expects numeric operands of the same type", span)),
         }
     }
 

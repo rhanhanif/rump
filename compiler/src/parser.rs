@@ -91,6 +91,10 @@ impl Parser {
                 let decl = self.parse_type_decl(is_pub)?;
                 Ok(Item::Type(decl))
             }
+            TokenKind::Enum if !is_unsafe => {
+                let decl = self.parse_enum_decl(is_pub)?;
+                Ok(Item::Enum(decl))
+            }
             TokenKind::Const if !is_unsafe => {
                 let decl = self.parse_const_decl(is_pub)?;
                 Ok(Item::Const(decl))
@@ -100,7 +104,7 @@ impl Parser {
                 let msg = if is_pub || is_unsafe {
                     "expected item declaration after modifier"
                 } else {
-                    "expected a top-level declaration (fn, type, const)"
+                    "expected a top-level declaration (fn, type, enum, const)"
                 };
                 Err(Diagnostic::error("E1005", msg, tok.span))
             }
@@ -193,6 +197,58 @@ impl Parser {
         })
     }
 
+    fn parse_enum_decl(&mut self, is_pub: bool) -> Result<EnumDecl, Diagnostic> {
+        let start = self.expect(&TokenKind::Enum, "E1018", "expected 'enum'")?;
+        let name = self.expect_ident("E1019", "expected enum name")?;
+        self.expect(&TokenKind::LBrace, "E1020", "expected '{' for enum declaration")?;
+        self.skip_newlines();
+
+        let mut variants = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            let vname = self.expect_ident("E1021", "expected enum variant name")?;
+            let mut fields = Vec::new();
+            if self.eat(&TokenKind::LParen) {
+                self.skip_newlines();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        self.skip_newlines();
+                        fields.push(self.parse_type_ref()?);
+                        self.skip_newlines();
+                        if self.eat(&TokenKind::Comma) {
+                            self.skip_newlines();
+                            if self.check(&TokenKind::RParen) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "E1022", "expected ')' after enum variant fields")?;
+            }
+            variants.push(EnumVariant {
+                name: vname.0,
+                fields,
+                span: vname.1,
+            });
+            self.skip_newlines();
+            if self.eat(&TokenKind::Comma) {
+                self.skip_newlines();
+            } else {
+                // allow newline-separated variants without comma
+                self.consume_terminators();
+            }
+        }
+
+        let end = self.expect(&TokenKind::RBrace, "E1023", "expected '}' to close enum declaration")?;
+        Ok(EnumDecl {
+            is_pub,
+            name: name.0,
+            variants,
+            span: self.span_from(start.span, end.span),
+        })
+    }
+
     fn parse_const_decl(&mut self, is_pub: bool) -> Result<ConstDecl, Diagnostic> {
         let start = self.expect(&TokenKind::Const, "E1018", "expected 'const'")?;
         let name = self.expect_ident("E1019", "expected constant name")?;
@@ -271,6 +327,7 @@ impl Parser {
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::If => self.parse_if_stmt().map(Stmt::If),
             TokenKind::While => self.parse_while_stmt(),
+            TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Break => {
                 let tok = self.advance().clone();
                 Ok(Stmt::Break(tok.span))
@@ -358,6 +415,111 @@ impl Parser {
         let body = self.parse_block()?;
         let span = self.span_from(start.span, body.span);
         Ok(Stmt::While(WhileStmt { condition, body, span }))
+    }
+
+    fn parse_match_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.expect(&TokenKind::Match, "E1032", "expected 'match'")?;
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace, "E1033", "expected '{' after match expression")?;
+        self.consume_terminators();
+
+        let mut arms = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            let pattern = self.parse_pattern()?;
+            self.expect(&TokenKind::FatArrow, "E1034", "expected '=>' in match arm")?;
+            let body = self.parse_block()?;
+            let span = self.span_from(pattern_span(&pattern), body.span);
+            arms.push(MatchArm { pattern, body, span });
+            self.consume_terminators();
+        }
+
+        let end = self.expect(&TokenKind::RBrace, "E1035", "expected '}' to close match")?;
+        Ok(Stmt::Match(MatchStmt {
+            expr,
+            arms,
+            span: self.span_from(start.span, end.span),
+        }))
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let tok = self.peek().clone();
+        match &tok.kind {
+            TokenKind::Ident(name) if name == "_" => {
+                self.advance();
+                Ok(Pattern::Wildcard(tok.span))
+            }
+            TokenKind::Int(v) => {
+                let v = *v;
+                self.advance();
+                Ok(Pattern::Int(v, tok.span))
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(Pattern::Bool(true, tok.span))
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(Pattern::Bool(false, tok.span))
+            }
+            TokenKind::String(s) => {
+                let s = s.clone();
+                self.advance();
+                Ok(Pattern::String(s, tok.span))
+            }
+            TokenKind::Ident(_) => {
+                let first = self.expect_ident("E1036", "expected pattern")?;
+                let mut path = vec![first.0.clone()];
+                let mut span = first.1;
+                while self.eat(&TokenKind::Dot) {
+                    let next = self.expect_ident("E1037", "expected name in pattern path")?;
+                    path.push(next.0);
+                    span = self.span_from(span, next.1);
+                }
+
+                if self.eat(&TokenKind::LParen) {
+                    let mut fields = Vec::new();
+                    self.skip_newlines();
+                    if !self.check(&TokenKind::RParen) {
+                        loop {
+                            self.skip_newlines();
+                            fields.push(self.parse_pattern()?);
+                            self.skip_newlines();
+                            if self.eat(&TokenKind::Comma) {
+                                self.skip_newlines();
+                                if self.check(&TokenKind::RParen) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RParen, "E1038", "expected ')' in pattern")?;
+                    return Ok(Pattern::Variant {
+                        path,
+                        fields,
+                        span: self.span_from(span, end.span),
+                    });
+                }
+
+                if path.len() == 1 {
+                    let name = path.remove(0);
+                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                        // Uppercase bare name is treated as a unit variant/path.
+                        Ok(Pattern::Path(vec![name], span))
+                    } else {
+                        Ok(Pattern::Binding(name, span))
+                    }
+                } else {
+                    Ok(Pattern::Path(path, span))
+                }
+            }
+            _ => Err(Diagnostic::error(
+                "E1039",
+                format!("expected pattern, found {}", token_name(&tok.kind)),
+                tok.span,
+            )),
+        }
     }
 
     fn parse_expr_or_assign_stmt(&mut self) -> Result<Stmt, Diagnostic> {
@@ -841,6 +1003,18 @@ impl Parser {
 
     fn span_from(&self, start: Span, end: Span) -> Span {
         Span::new(start.line, start.col, end.col.saturating_sub(start.col) + end.len.max(1))
+    }
+}
+
+fn pattern_span(p: &Pattern) -> Span {
+    match p {
+        Pattern::Wildcard(s) => *s,
+        Pattern::Int(_, s) => *s,
+        Pattern::Bool(_, s) => *s,
+        Pattern::String(_, s) => *s,
+        Pattern::Binding(_, s) => *s,
+        Pattern::Path(_, s) => *s,
+        Pattern::Variant { span, .. } => *span,
     }
 }
 

@@ -1,0 +1,33 @@
+﻿mod main
+
+enum Status {
+    Ok
+    NotFound
+    Error(i32)
+}
+
+fn show(s: Status) {
+    match s {
+        Status.Ok => {
+            println("ok")
+        }
+        Status.NotFound => {
+            println("not found")
+        }
+        Status.Error(code) => {
+            println(code)
+        }
+    }
+    return
+}
+
+fn main() -> i32 {
+    let a = Status.Ok
+    let b = Status.NotFound
+    let c = Status.Error(500)
+
+    show(a)
+    show(b)
+    show(c)
+    return 0
+}

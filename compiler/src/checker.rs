@@ -61,9 +61,18 @@ struct TypeDef {
     _span: Span,
 }
 
+#[derive(Debug, Clone)]
+struct EnumDef {
+    variants: HashMap<String, Vec<Type>>,
+    _span: Span,
+}
+
 pub struct Checker {
     functions: HashMap<String, FnSig>,
     types: HashMap<String, TypeDef>,
+    enums: HashMap<String, EnumDef>,
+    // variant name -> (enum name, field types) for unqualified resolution
+    variant_index: HashMap<String, (String, Vec<Type>)>,
     scopes: Vec<HashMap<String, Type>>,
     current_return: Type,
     errors: Vec<Diagnostic>,
@@ -74,6 +83,8 @@ impl Checker {
         Self {
             functions: HashMap::new(),
             types: HashMap::new(),
+            enums: HashMap::new(),
+            variant_index: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_return: Type::Unit,
             errors: Vec::new(),
@@ -102,7 +113,7 @@ impl Checker {
         // collect type defs
         for item in &program.items {
             if let Item::Type(t) = item {
-                if self.types.contains_key(&t.name) {
+                if self.types.contains_key(&t.name) || self.enums.contains_key(&t.name) {
                     self.errors.push(Diagnostic::error(
                         "E2001",
                         format!("duplicate type '{}'", t.name),
@@ -119,6 +130,35 @@ impl Checker {
                     TypeDef {
                         fields,
                         _span: t.span,
+                    },
+                );
+            }
+        }
+
+        // collect enum defs
+        for item in &program.items {
+            if let Item::Enum(e) = item {
+                if self.enums.contains_key(&e.name) || self.types.contains_key(&e.name) {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!("duplicate type '{}'", e.name),
+                        e.span,
+                    ));
+                    continue;
+                }
+                let mut variants = HashMap::new();
+                for v in &e.variants {
+                    let fields = v.fields.iter().map(type_from_ref).collect::<Vec<_>>();
+                    // index unqualified name (last one wins only if not conflicting; keep simple)
+                    self.variant_index
+                        .insert(v.name.clone(), (e.name.clone(), fields.clone()));
+                    variants.insert(v.name.clone(), fields);
+                }
+                self.enums.insert(
+                    e.name.clone(),
+                    EnumDef {
+                        variants,
+                        _span: e.span,
                     },
                 );
             }
@@ -161,7 +201,7 @@ impl Checker {
                     let value_ty = self.check_expr(&c.value);
                     self.expect_type(&ty, &value_ty, c.value.span, "constant value");
                 }
-                Item::Type(_) => {}
+                Item::Type(_) | Item::Enum(_) => {}
             }
         }
 
@@ -262,11 +302,104 @@ impl Checker {
                 }
                 self.check_block(&s.body);
             }
+            Stmt::Match(s) => {
+                let expr_ty = self.check_expr(&s.expr);
+                for arm in &s.arms {
+                    self.push_scope();
+                    self.check_pattern(&arm.pattern, &expr_ty);
+                    self.check_block(&arm.body);
+                    self.pop_scope();
+                }
+            }
             Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Expr(s) => {
                 self.check_expr(&s.expr);
             }
         }
+    }
+
+    fn check_pattern(&mut self, pattern: &Pattern, expected: &Type) {
+        match pattern {
+            Pattern::Wildcard(_) => {}
+            Pattern::Int(_, span) => self.expect_type(&Type::I32, expected, *span, "match pattern"),
+            Pattern::Bool(_, span) => self.expect_type(&Type::Bool, expected, *span, "match pattern"),
+            Pattern::String(_, span) => self.expect_type(&Type::String, expected, *span, "match pattern"),
+            Pattern::Binding(name, _) => {
+                self.define(name.clone(), expected.clone());
+            }
+            Pattern::Path(path, span) => {
+                if let Some((enum_name, variant_name, field_types)) = self.resolve_variant_path(path) {
+                    if !field_types.is_empty() {
+                        self.errors.push(Diagnostic::error(
+                            "E2018",
+                            format!("variant '{}.{}' expects payload fields", enum_name, variant_name),
+                            *span,
+                        ));
+                    }
+                    self.expect_type(&Type::Named(enum_name), expected, *span, "match pattern");
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2019",
+                        format!("unknown variant '{}'", path.join(".")),
+                        *span,
+                    ));
+                }
+            }
+            Pattern::Variant { path, fields, span } => {
+                if let Some((enum_name, variant_name, field_types)) = self.resolve_variant_path(path) {
+                    if field_types.len() != fields.len() {
+                        self.errors.push(Diagnostic::error(
+                            "E2020",
+                            format!(
+                                "variant '{}.{}' expects {} field(s), found {}",
+                                enum_name,
+                                variant_name,
+                                field_types.len(),
+                                fields.len()
+                            ),
+                            *span,
+                        ));
+                    }
+                    self.expect_type(&Type::Named(enum_name.clone()), expected, *span, "match pattern");
+                    for (pat, ty) in fields.iter().zip(field_types.iter()) {
+                        self.check_pattern(pat, ty);
+                    }
+                    // if more patterns than fields, still check them
+                    if fields.len() > field_types.len() {
+                        for pat in fields.iter().skip(field_types.len()) {
+                            self.check_pattern(pat, &Type::Unknown);
+                        }
+                    }
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2019",
+                        format!("unknown variant '{}'", path.join(".")),
+                        *span,
+                    ));
+                    for pat in fields {
+                        self.check_pattern(pat, &Type::Unknown);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_variant_path(&self, path: &[String]) -> Option<(String, String, Vec<Type>)> {
+        if path.len() == 2 {
+            let enum_name = &path[0];
+            let variant_name = &path[1];
+            if let Some(enum_def) = self.enums.get(enum_name) {
+                if let Some(fields) = enum_def.variants.get(variant_name) {
+                    return Some((enum_name.clone(), variant_name.clone(), fields.clone()));
+                }
+            }
+        } else if path.len() == 1 {
+            let variant_name = &path[0];
+            if let Some((enum_name, fields)) = self.variant_index.get(variant_name) {
+                return Some((enum_name.clone(), variant_name.clone(), fields.clone()));
+            }
+        }
+        None
     }
 
     fn check_expr(&mut self, expr: &Expr) -> Type {
@@ -302,25 +435,35 @@ impl Checker {
                 }
             }
             ExprKind::Call { callee, args } => {
+                // enum variant constructor: Enum.Variant(...)
+                if let Some((enum_name, variant_name, field_types)) = self.resolve_enum_constructor(callee) {
+                    if field_types.len() != args.len() {
+                        self.errors.push(Diagnostic::error(
+                            "E2021",
+                            format!(
+                                "variant '{}.{}' expects {} argument(s), found {}",
+                                enum_name,
+                                variant_name,
+                                field_types.len(),
+                                args.len()
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    for (arg, expected) in args.iter().zip(field_types.iter()) {
+                        let got = self.check_expr(arg);
+                        self.expect_type(expected, &got, arg.span, "enum variant argument");
+                    }
+                    for arg in args.iter().skip(field_types.len()) {
+                        self.check_expr(arg);
+                    }
+                    return Type::Named(enum_name);
+                }
+
                 for arg in args {
                     self.check_expr(arg);
                 }
-                let name = match &callee.kind {
-                    ExprKind::Ident(n) => Some(n.clone()),
-                    ExprKind::Path(parts) => Some(parts.join(".")),
-                    ExprKind::Field { object, name } => {
-                        if let ExprKind::Ident(base) = &object.kind {
-                            Some(format!("{}.{}", base, name))
-                        } else if let ExprKind::Path(parts) = &object.kind {
-                            let mut p = parts.clone();
-                            p.push(name.clone());
-                            Some(p.join("."))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
+                let name = self.callable_name(callee);
 
                 if let Some(name) = name {
                     if let Some(sig) = self.functions.get(&name).cloned() {
@@ -409,6 +552,22 @@ impl Checker {
                 }
             }
             ExprKind::Field { object, name } => {
+                // enum unit variant: Enum.Variant
+                if let ExprKind::Ident(enum_name) = &object.kind {
+                    if let Some(enum_def) = self.enums.get(enum_name) {
+                        if let Some(fields) = enum_def.variants.get(name) {
+                            if !fields.is_empty() {
+                                self.errors.push(Diagnostic::error(
+                                    "E2022",
+                                    format!("variant '{}.{}' expects payload fields", enum_name, name),
+                                    expr.span,
+                                ));
+                            }
+                            return Type::Named(enum_name.clone());
+                        }
+                    }
+                }
+
                 let obj_ty = self.check_expr(object);
                 if let Type::Named(type_name) = obj_ty {
                     if let Some(type_def) = self.types.get(&type_name).cloned() {
@@ -454,7 +613,6 @@ impl Checker {
                             ));
                         }
                     }
-                    // missing field check (basic)
                     for field_name in type_def.fields.keys() {
                         if !fields.iter().any(|(n, _)| n == field_name) {
                             self.errors.push(Diagnostic::error(
@@ -478,6 +636,48 @@ impl Checker {
                 }
             }
             ExprKind::Group(inner) => self.check_expr(inner),
+        }
+    }
+
+    fn resolve_enum_constructor(&self, callee: &Expr) -> Option<(String, String, Vec<Type>)> {
+        match &callee.kind {
+            ExprKind::Field { object, name } => {
+                if let ExprKind::Ident(enum_name) = &object.kind {
+                    if let Some(enum_def) = self.enums.get(enum_name) {
+                        if let Some(fields) = enum_def.variants.get(name) {
+                            return Some((enum_name.clone(), name.clone(), fields.clone()));
+                        }
+                    }
+                }
+                None
+            }
+            ExprKind::Ident(name) => {
+                // unqualified variant constructor
+                if let Some((enum_name, fields)) = self.variant_index.get(name) {
+                    return Some((enum_name.clone(), name.clone(), fields.clone()));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn callable_name(&self, callee: &Expr) -> Option<String> {
+        match &callee.kind {
+            ExprKind::Ident(n) => Some(n.clone()),
+            ExprKind::Path(parts) => Some(parts.join(".")),
+            ExprKind::Field { object, name } => {
+                if let ExprKind::Ident(base) = &object.kind {
+                    Some(format!("{}.{}", base, name))
+                } else if let ExprKind::Path(parts) = &object.kind {
+                    let mut p = parts.clone();
+                    p.push(name.clone());
+                    Some(p.join("."))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 

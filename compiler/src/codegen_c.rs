@@ -3,19 +3,30 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::diagnostic::{Diagnostic, Span};
 
+#[derive(Clone)]
+struct EnumInfo {
+    variants: Vec<(String, Vec<String>)>, // (variant_name, [c_field_types])
+}
+
 pub struct CCodegen {
     output: String,
     indent: usize,
     functions: HashSet<String>,
     function_returns: HashMap<String, String>,
     struct_types: HashMap<String, Vec<(String, String)>>, // name -> [(field, c_type)]
+    enums: HashMap<String, EnumInfo>,
+    variant_index: HashMap<String, String>, // variant -> enum name
     scopes: Vec<HashMap<String, String>>, // var name -> C type
+    tmp_counter: usize,
 }
 
 impl CCodegen {
     pub fn new(program: &Program) -> Self {
         let mut functions = HashSet::new();
         let mut function_returns = HashMap::new();
+        let mut enums = HashMap::new();
+        let mut variant_index = HashMap::new();
+
         for item in &program.items {
             if let Item::Function(f) = item {
                 functions.insert(f.name.clone());
@@ -25,14 +36,31 @@ impl CCodegen {
                 };
                 function_returns.insert(f.name.clone(), ret);
             }
+            if let Item::Enum(e) = item {
+                let mut variants = Vec::new();
+                for v in &e.variants {
+                    let fields = v
+                        .fields
+                        .iter()
+                        .map(|t| c_type(t).unwrap_or_else(|_| "int64_t".to_string()))
+                        .collect::<Vec<_>>();
+                    variant_index.insert(v.name.clone(), e.name.clone());
+                    variants.push((v.name.clone(), fields));
+                }
+                enums.insert(e.name.clone(), EnumInfo { variants });
+            }
         }
+
         Self {
             output: String::new(),
             indent: 0,
             functions,
             function_returns,
             struct_types: HashMap::new(),
+            enums,
+            variant_index,
             scopes: vec![HashMap::new()],
+            tmp_counter: 0,
         }
     }
 
@@ -41,6 +69,7 @@ impl CCodegen {
         self.emit_line("#include <stdint.h>");
         self.emit_line("#include <inttypes.h>");
         self.emit_line("#include <stdbool.h>");
+        self.emit_line("#include <string.h>");
         self.emit_line("");
         self.emit_line("static void rump_print_i64(int64_t v) { printf(\"%lld\", (long long)v); }");
         self.emit_line("static void rump_print_f64(double v) { printf(\"%g\", v); }");
@@ -67,6 +96,14 @@ impl CCodegen {
                 self.emit_line(&format!("}} {};", c_ident(&t.name)));
                 self.emit_line("");
                 self.struct_types.insert(t.name.clone(), fields);
+            }
+        }
+
+        // enum declarations
+        for item in &program.items {
+            if let Item::Enum(e) = item {
+                self.emit_enum_decl(e)?;
+                self.emit_line("");
             }
         }
 
@@ -97,7 +134,9 @@ impl CCodegen {
             self.emit_line("int main(void) {");
             self.indent += 1;
             let main_ret_is_i32 = program.items.iter().any(|item| match item {
-                Item::Function(f) if f.name == "main" => matches!(&f.return_type, Some(TypeRef::Named(n)) if n == "i32" || n == "i64"),
+                Item::Function(f) if f.name == "main" => {
+                    matches!(&f.return_type, Some(TypeRef::Named(n)) if n == "i32" || n == "i64")
+                }
                 _ => false,
             });
             let main_returns_unit = program.items.iter().any(|item| match item {
@@ -118,6 +157,47 @@ impl CCodegen {
         }
 
         Ok(self.output)
+    }
+
+    fn emit_enum_decl(&mut self, e: &EnumDecl) -> Result<(), Diagnostic> {
+        let tag_name = format!("{}_Tag", c_ident(&e.name));
+        self.emit_line(&format!("typedef enum {{"));
+        self.indent += 1;
+        for (i, v) in e.variants.iter().enumerate() {
+            let comma = if i + 1 == e.variants.len() { "" } else { "," };
+            self.emit_line(&format!("{}_{}{}", c_ident(&e.name), c_ident(&v.name), comma));
+        }
+        self.indent -= 1;
+        self.emit_line(&format!("}} {};", tag_name));
+        self.emit_line("");
+
+        self.emit_line(&format!("typedef struct {} {{", c_ident(&e.name)));
+        self.indent += 1;
+        self.emit_line(&format!("{} tag;", tag_name));
+        // union only if any variant has payload
+        let has_payload = e.variants.iter().any(|v| !v.fields.is_empty());
+        if has_payload {
+            self.emit_line("union {");
+            self.indent += 1;
+            for v in &e.variants {
+                if v.fields.is_empty() {
+                    continue;
+                }
+                self.emit_line(&format!("struct {{"));
+                self.indent += 1;
+                for (idx, field_ty) in v.fields.iter().enumerate() {
+                    let cty = c_type(field_ty)?;
+                    self.emit_line(&format!("{} _{};", cty, idx));
+                }
+                self.indent -= 1;
+                self.emit_line(&format!("}} {};", c_ident(&v.name)));
+            }
+            self.indent -= 1;
+            self.emit_line("} data;");
+        }
+        self.indent -= 1;
+        self.emit_line(&format!("}} {};", c_ident(&e.name)));
+        Ok(())
     }
 
     fn emit_function(&mut self, f: &FnDecl) -> Result<(), Diagnostic> {
@@ -232,6 +312,9 @@ impl CCodegen {
                 self.indent -= 1;
                 self.emit_line("}");
             }
+            Stmt::Match(s) => {
+                self.emit_match(s)?;
+            }
             Stmt::Break(_) => self.emit_line("break;"),
             Stmt::Continue(_) => self.emit_line("continue;"),
             Stmt::Expr(s) => {
@@ -240,6 +323,167 @@ impl CCodegen {
             }
         }
         Ok(())
+    }
+
+    fn emit_match(&mut self, s: &MatchStmt) -> Result<(), Diagnostic> {
+        let expr = self.emit_expr(&s.expr)?;
+        let ty = self.infer_c_type(&s.expr);
+        self.tmp_counter += 1;
+        let tmp = format!("__rump_match_{}", self.tmp_counter);
+        self.emit_line("{");
+        self.indent += 1;
+        self.emit_line(&format!("{} {} = {};", ty, tmp, expr));
+
+        let mut first = true;
+        let mut opened = false;
+        for arm in &s.arms {
+            let cond = self.pattern_condition(&arm.pattern, &tmp, &ty)?;
+            if let Some(cond) = cond {
+                if first {
+                    self.emit_line(&format!("if ({}) {{", cond));
+                    first = false;
+                    opened = true;
+                } else {
+                    self.emit_line(&format!("}} else if ({}) {{", cond));
+                    opened = true;
+                }
+            } else {
+                if first {
+                    self.emit_line("{");
+                    first = false;
+                    opened = true;
+                } else {
+                    self.emit_line("} else {");
+                    opened = true;
+                }
+            }
+            self.indent += 1;
+            self.push_scope();
+            self.emit_pattern_bindings(&arm.pattern, &tmp, &ty)?;
+            for st in &arm.body.stmts {
+                self.emit_stmt(st)?;
+            }
+            self.pop_scope();
+            self.indent -= 1;
+        }
+        if opened {
+            self.emit_line("}");
+        }
+        self.indent -= 1;
+        self.emit_line("}");
+        Ok(())
+    }
+
+    fn pattern_condition(&self, pattern: &Pattern, tmp: &str, ty: &str) -> Result<Option<String>, Diagnostic> {
+        match pattern {
+            Pattern::Wildcard(_) => Ok(None),
+            Pattern::Binding(_, _) => Ok(None),
+            Pattern::Int(v, _) => Ok(Some(format!("{} == INT64_C({})", tmp, v))),
+            Pattern::Bool(v, _) => Ok(Some(format!("{} == {}", tmp, if *v { "true" } else { "false" }))),
+            Pattern::String(v, _) => Ok(Some(format!("strcmp({}, \"{}\") == 0", tmp, escape_c_string(v)))),
+            Pattern::Path(path, _) => {
+                let (enum_name, variant_name) = self.resolve_variant_pattern_name(path).ok_or_else(|| {
+                    Diagnostic::error("E4006", format!("unknown variant pattern '{}'", path.join(".")), pattern_span_owned(pattern))
+                })?;
+                Ok(Some(format!("{}.tag == {}_{}", tmp, c_ident(&enum_name), c_ident(&variant_name))))
+            }
+            Pattern::Variant { path, .. } => {
+                let (_, variant_name) = self.resolve_variant_pattern_name(path).ok_or_else(|| {
+                    Diagnostic::error("E4006", format!("unknown variant pattern '{}'", path.join(".")), pattern_span_owned(pattern))
+                })?;
+                let enum_name = self.enum_name_for_variant(&variant_name).unwrap_or_default();
+                Ok(Some(format!("{}.tag == {}_{}", tmp, c_ident(&enum_name), c_ident(&variant_name))))
+            }
+        }
+    }
+
+    fn emit_pattern_bindings(&mut self, pattern: &Pattern, tmp: &str, _ty: &str) -> Result<(), Diagnostic> {
+        match pattern {
+            Pattern::Binding(name, _) => {
+                let vty = self.lookup_var(tmp).unwrap_or_else(|| "int64_t".to_string());
+                self.define_var(name.clone(), vty.clone());
+                self.emit_line(&format!("{} {} = {};", vty, c_ident(name), tmp));
+            }
+            Pattern::Variant { path, fields, .. } => {
+                let (enum_name, variant_name) = self.resolve_variant_pattern_name(path).ok_or_else(|| {
+                    Diagnostic::error("E4007", format!("unknown variant pattern '{}'", path.join(".")), pattern_span_owned(pattern))
+                })?;
+                let enum_info = self.enums.get(&enum_name).cloned();
+                if let Some(enum_info) = enum_info {
+                    if let Some((_, field_types)) = enum_info.variants.iter().find(|(n, _)| n == &variant_name) {
+                        for (i, (pat, fty)) in fields.iter().zip(field_types.iter()).enumerate() {
+                            if let Pattern::Binding(name, _) = pat {
+                                self.define_var(name.clone(), fty.clone());
+                                self.emit_line(&format!(
+                                    "{} {} = {}.data.{}._{};",
+                                    fty,
+                                    c_ident(name),
+                                    tmp,
+                                    c_ident(&variant_name),
+                                    i
+                                ));
+                            } else if let Pattern::Wildcard(_) = pat {
+                                // ignore
+                            } else {
+                                // nested patterns not supported in C backend v0
+                                return Err(Diagnostic::error(
+                                    "E4008",
+                                    "nested match patterns are not supported by the C backend v0",
+                                    pattern_span_owned(pat),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_variant_pattern_name(&self, path: &[String]) -> Option<(String, String)> {
+        if path.len() == 2 {
+            let enum_name = &path[0];
+            let variant_name = &path[1];
+            if let Some(info) = self.enums.get(enum_name) {
+                if info.variants.iter().any(|(n, _)| n == variant_name) {
+                    return Some((enum_name.clone(), variant_name.clone()));
+                }
+            }
+            None
+        } else if path.len() == 1 {
+            let variant_name = &path[0];
+            let enum_name = self.variant_index.get(variant_name)?;
+            return Some((enum_name.clone(), variant_name.clone()));
+        } else {
+            None
+        }
+    }
+
+    fn enum_name_for_variant(&self, variant: &str) -> Option<String> {
+        self.variant_index.get(variant).cloned()
+    }
+
+    fn resolve_enum_constructor(&self, callee: &Expr) -> Option<(String, String, Vec<String>)> {
+        match &callee.kind {
+            ExprKind::Field { object, name } => {
+                if let ExprKind::Ident(enum_name) = &object.kind {
+                    if let Some(info) = self.enums.get(enum_name) {
+                        if let Some((_, fields)) = info.variants.iter().find(|(n, _)| n == name) {
+                            return Some((enum_name.clone(), name.clone(), fields.clone()));
+                        }
+                    }
+                }
+                None
+            }
+            ExprKind::Ident(name) => {
+                let enum_name = self.variant_index.get(name)?;
+                let info = self.enums.get(enum_name)?;
+                let (_, fields) = info.variants.iter().find(|(n, _)| n == name)?;
+                Some((enum_name.clone(), name.clone(), fields.clone()))
+            }
+            _ => None,
+        }
     }
 
     fn emit_expr(&mut self, expr: &Expr) -> Result<String, Diagnostic> {
@@ -258,6 +502,29 @@ impl CCodegen {
             ExprKind::Ident(name) => Ok(c_ident(name)),
             ExprKind::Path(parts) => Ok(parts.join("_")),
             ExprKind::Call { callee, args } => {
+                // enum variant constructor
+                if let Some((enum_name, variant_name, field_types)) = self.resolve_enum_constructor(callee) {
+                    let mut vals = Vec::new();
+                    for arg in args {
+                        vals.push(self.emit_expr(arg)?);
+                    }
+                    if field_types.is_empty() {
+                        return Ok(format!("(({}){{ .tag = {}_{} }})", c_ident(&enum_name), c_ident(&enum_name), c_ident(&variant_name)));
+                    }
+                    let mut inner = Vec::new();
+                    for (i, v) in vals.iter().enumerate() {
+                        inner.push(format!("._{} = {}", i, v));
+                    }
+                    return Ok(format!(
+                        "(({}){{ .tag = {}_{}, .data.{} = {{ {} }} }})",
+                        c_ident(&enum_name),
+                        c_ident(&enum_name),
+                        c_ident(&variant_name),
+                        c_ident(&variant_name),
+                        inner.join(", ")
+                    ));
+                }
+
                 let name = match &callee.kind {
                     ExprKind::Ident(n) => n.clone(),
                     ExprKind::Path(parts) => parts.join("."),
@@ -331,6 +598,14 @@ impl CCodegen {
                 Ok(format!("({})", v))
             }
             ExprKind::Field { object, name } => {
+                // Enum unit variant: Enum.Variant
+                if let ExprKind::Ident(enum_name) = &object.kind {
+                    if let Some(info) = self.enums.get(enum_name) {
+                        if info.variants.iter().any(|(n, _)| n == name) {
+                            return Ok(format!("(({}){{ .tag = {}_{} }})", c_ident(enum_name), c_ident(enum_name), c_ident(name)));
+                        }
+                    }
+                }
                 let obj = self.emit_expr(object)?;
                 Ok(format!("{}.{}", obj, c_ident(name)))
             }
@@ -382,7 +657,6 @@ impl CCodegen {
         Ok(format!("{}({})", func, value))
     }
 
-
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }
@@ -432,6 +706,14 @@ impl CCodegen {
             ExprKind::Group(inner) => self.infer_c_type(inner),
             ExprKind::StructLit { path, .. } => c_ident(&path.join(".")),
             ExprKind::Field { object, name } => {
+                // enum unit variant
+                if let ExprKind::Ident(enum_name) = &object.kind {
+                    if let Some(info) = self.enums.get(enum_name) {
+                        if info.variants.iter().any(|(n, _)| n == name) {
+                            return c_ident(enum_name);
+                        }
+                    }
+                }
                 let obj_ty = self.infer_c_type(object);
                 if let Some(fields) = self.struct_types.get(&obj_ty) {
                     for (fname, fty) in fields {
@@ -443,6 +725,10 @@ impl CCodegen {
                 "int64_t".to_string()
             }
             ExprKind::Call { callee, .. } => {
+                // enum constructor
+                if let Some((enum_name, _, _)) = self.resolve_enum_constructor(callee) {
+                    return c_ident(&enum_name);
+                }
                 let name = match &callee.kind {
                     ExprKind::Ident(n) => n.clone(),
                     ExprKind::Path(parts) => parts.join("."),
@@ -475,6 +761,18 @@ impl CCodegen {
         }
         self.output.push_str(line);
         self.output.push('\n');
+    }
+}
+
+fn pattern_span_owned(p: &Pattern) -> Span {
+    match p {
+        Pattern::Wildcard(s) => *s,
+        Pattern::Int(_, s) => *s,
+        Pattern::Bool(_, s) => *s,
+        Pattern::String(_, s) => *s,
+        Pattern::Binding(_, s) => *s,
+        Pattern::Path(_, s) => *s,
+        Pattern::Variant { span, .. } => *span,
     }
 }
 
@@ -531,7 +829,7 @@ fn c_ident(name: &str) -> String {
     match name {
         "int" | "char" | "float" | "double" | "return" | "if" | "else" | "while" | "for" | "void"
         | "struct" | "typedef" | "const" | "static" | "break" | "continue" | "switch" | "case"
-        | "default" | "signed" | "unsigned" | "long" | "short" => format!("r_{}", name),
+        | "default" | "signed" | "unsigned" | "long" | "short" | "union" | "enum" => format!("r_{}", name),
         _ => name.to_string(),
     }
 }
