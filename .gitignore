@@ -1,11 +1,12 @@
-# Local design notes (kept out of GitHub for now)
-/docs/
+# Local design proposals (kept out of GitHub)
+/docs/id/DESIGN_PROPOSAL.md
+/docs/en/DESIGN_PROPOSAL.md
 
 # Build outputs
-/target/
-/build/
-/dist/
-/out/
+target/
+build/
+dist/
+out/
 
 # Compiler/bootstrap artifacts
 *.exe

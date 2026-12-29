@@ -1,0 +1,12 @@
+[package]
+name = "rump"
+version = "0.1.0"
+edition = "2024"
+description = "Bootstrap compiler for the RUMP programming language"
+license = "MIT"
+
+[[bin]]
+name = "rump"
+path = "src/main.rs"
+
+[dependencies]

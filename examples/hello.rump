@@ -1,0 +1,6 @@
+mod main
+
+fn main() -> i32 {
+    println("Hello, RUMP")
+    return 0
+}
